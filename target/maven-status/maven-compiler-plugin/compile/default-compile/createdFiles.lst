@@ -1,9 +1,0 @@
-crisol\Column.class
-crisol\Table.class
-module-info.class
-crisol\RelationType.class
-crisol\SqlToMermaidConverter$1.class
-crisol\ConversionResult.class
-crisol\SqlToMermaidApp.class
-crisol\SqlToMermaidConverter.class
-crisol\Relation.class

@@ -300,6 +300,181 @@ class SqlToMermaidConverterTest {
     }
 
     @Test
+    void testAlterTableAddColumn() {
+        // Columnas agregadas después vía ALTER TABLE ADD [COLUMN] deben
+        // aparecer en el diagrama igual que las declaradas en el CREATE TABLE
+        // original, incluyendo detección de FK inline.
+        String sql = """
+            CREATE TABLE productos (
+                id INTEGER PRIMARY KEY,
+                nombre VARCHAR(100)
+            );
+
+            CREATE TABLE categorias (
+                id INTEGER PRIMARY KEY,
+                nombre VARCHAR(100)
+            );
+
+            ALTER TABLE productos ADD COLUMN precio NUMERIC(10,2) DEFAULT 0;
+            ALTER TABLE productos ADD stock INTEGER DEFAULT 0 NOT NULL;
+            ALTER TABLE productos ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES categorias(id);
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+        String diagram = result.getMermaidDiagram();
+
+        assertTrue(diagram.contains("PRECIO NUMERIC(10,2)"), "Should add column via ALTER TABLE ADD COLUMN");
+        assertTrue(diagram.contains("STOCK INTEGER \"NOT NULL\""), "Should add column via ALTER TABLE ADD without the COLUMN keyword");
+        assertTrue(diagram.contains("CATEGORY_ID INTEGER FK"), "Should add column via ALTER TABLE ADD COLUMN IF NOT EXISTS");
+        assertEquals(1, result.getRelationCount(), "Should detect the inline FK on a column added via ALTER TABLE");
+    }
+
+    @Test
+    void testCompositeForeignKeyIsOneRelationNotOnePerColumn() {
+        // Una FK compuesta (varias columnas) debe verse como UNA sola línea
+        // entre las dos tablas, no una línea duplicada por columna.
+        String sql = """
+            CREATE TABLE tenants (
+                tenant_id INTEGER,
+                region_id INTEGER,
+                PRIMARY KEY (tenant_id, region_id)
+            );
+
+            CREATE TABLE accounts (
+                id INTEGER PRIMARY KEY,
+                tenant_id INTEGER,
+                region_id INTEGER,
+                FOREIGN KEY (tenant_id, region_id) REFERENCES tenants(tenant_id, region_id)
+            );
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+        String diagram = result.getMermaidDiagram();
+
+        assertEquals(1, result.getRelationCount(), "A composite FK should produce a single relation, not one per column");
+        assertTrue(diagram.contains("TENANTS ||--o{ ACCOUNTS : \"TENANT_ID, REGION_ID has 1:N\""),
+                "Should label the relation with all FK columns joined together");
+    }
+
+    @Test
+    void testMySqlBacktickIdentifiers() {
+        String sql = """
+            CREATE TABLE `mi_base`.`usuarios` (
+                `id` INT NOT NULL PRIMARY KEY,
+                `nombre completo` VARCHAR(100) NOT NULL
+            );
+
+            CREATE TABLE `pedidos` (
+                `id` INT NOT NULL PRIMARY KEY,
+                `id_usuario` INT,
+                FOREIGN KEY (`id_usuario`) REFERENCES `mi_base`.`usuarios`(`id`)
+            );
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+        String diagram = result.getMermaidDiagram();
+
+        assertEquals(2, result.getTableCount(), "Should parse both backtick-quoted tables");
+        assertFalse(diagram.contains("`"), "Should strip all backticks from the diagram");
+        assertTrue(diagram.contains("USUARIOS"), "Should extract table name from schema-qualified backtick identifier");
+        assertTrue(diagram.contains("NOMBRE_COMPLETO"), "Should normalize a backtick-quoted identifier containing spaces");
+        assertEquals(1, result.getRelationCount(), "Should detect FK between backtick-quoted tables");
+    }
+
+    @Test
+    void testNotNullIndicator() {
+        String sql = """
+            CREATE TABLE users (
+                id SERIAL PRIMARY KEY,
+                email VARCHAR(100) NOT NULL,
+                nickname VARCHAR(50)
+            );
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+        String diagram = result.getMermaidDiagram();
+
+        assertTrue(diagram.contains("EMAIL VARCHAR(100) \"NOT NULL\""), "Should annotate NOT NULL columns");
+        assertFalse(diagram.contains("ID INTEGER PK \"NOT NULL\""), "Should not double-annotate PK columns (PK already implies NOT NULL)");
+        assertFalse(diagram.contains("NICKNAME VARCHAR(50) \"NOT NULL\""), "Should not annotate nullable columns");
+    }
+
+    @Test
+    void testPartitionedParentTableWithTrailingPartitionByClause() {
+        // La cláusula "PARTITION BY RANGE (fecha)" viene después del cierre de la
+        // lista de columnas y trae sus propios paréntesis: antes esto rompía el
+        // parseo de la última columna (monto) porque se tomaba el último ')' de
+        // todo el bloque en vez del que realmente cierra la lista de columnas.
+        String sql = """
+            CREATE TABLE ventas (
+                id INTEGER,
+                fecha DATE,
+                monto NUMERIC(10,2)
+            ) PARTITION BY RANGE (fecha);
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+        String diagram = result.getMermaidDiagram();
+
+        assertEquals(1, result.getTableCount(), "Should parse the partitioned parent table");
+        assertTrue(diagram.contains("MONTO NUMERIC(10,2)"), "Should parse the last column cleanly, without PARTITION BY leaking into its type");
+        assertFalse(diagram.contains("PARTITION"), "Should not leak the PARTITION BY clause into the diagram");
+    }
+
+    @Test
+    void testPartitionOfChildTableIsIgnored() {
+        String sql = """
+            CREATE TABLE ventas (
+                id INTEGER,
+                fecha DATE
+            ) PARTITION BY RANGE (fecha);
+
+            CREATE TABLE ventas_2024 PARTITION OF ventas
+                FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+        String diagram = result.getMermaidDiagram();
+
+        assertEquals(1, result.getTableCount(), "Should only keep the partitioned parent table, ignoring the partition child");
+        assertFalse(diagram.contains("VENTAS_2024"), "Should not render the partition child as its own (empty/garbled) table");
+    }
+
+    @Test
+    void testSameTableNameInDifferentSchemasIsNotMerged() {
+        // "clientes" existe en dos esquemas distintos con columnas diferentes.
+        // Antes se fusionaban (mismo nombre normalizado), perdiendo las columnas
+        // de la segunda tabla. Ahora deben desambiguarse y conservar ambas.
+        String sql = """
+            CREATE TABLE public.clientes (
+                id integer PRIMARY KEY,
+                nombre varchar(100)
+            );
+
+            CREATE TABLE staging.clientes (
+                id integer PRIMARY KEY,
+                email_temporal varchar(150)
+            );
+
+            CREATE TABLE public.pedidos (
+                id integer PRIMARY KEY,
+                cliente_id integer REFERENCES public.clientes(id)
+            );
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+        String diagram = result.getMermaidDiagram();
+
+        assertEquals(3, result.getTableCount(), "Should keep both clientes tables plus pedidos, not merge them");
+        assertTrue(diagram.contains("PUBLIC_CLIENTES"), "Should disambiguate the public schema table");
+        assertTrue(diagram.contains("STAGING_CLIENTES"), "Should disambiguate the staging schema table");
+        assertTrue(diagram.contains("NOMBRE"), "Should keep columns from the public.clientes table");
+        assertTrue(diagram.contains("EMAIL_TEMPORAL"), "Should keep columns from the staging.clientes table");
+        assertEquals(1, result.getRelationCount(), "FK should resolve to the schema-qualified public.clientes table");
+        assertTrue(diagram.contains("PUBLIC_CLIENTES ||--o{ PEDIDOS"), "FK relation should point at the disambiguated public.clientes table");
+    }
+
+    @Test
     void testIgnoreDynamicSqlTables() {
         // Simula SQL dinámico con concatenación PL/pgSQL
         String sql = """
@@ -426,6 +601,118 @@ class SqlToMermaidConverterTest {
             "Should not have spaces in column types");
     }
     
+    @Test
+    void testManyToManyJunctionTableWithExtraColumns() {
+        // Tabla de unión "real": trae columnas de auditoría además de las 2 FKs
+        // y no declara PK propia. Debe seguir detectándose como N:N.
+        String sql = """
+            CREATE TABLE students (
+                id INTEGER PRIMARY KEY,
+                name VARCHAR(100)
+            );
+
+            CREATE TABLE courses (
+                id INTEGER PRIMARY KEY,
+                title VARCHAR(100)
+            );
+
+            CREATE TABLE enrollments (
+                student_id INTEGER REFERENCES students(id),
+                course_id INTEGER REFERENCES courses(id),
+                enrolled_at TIMESTAMP,
+                created_by VARCHAR(50)
+            );
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", true);
+
+        assertEquals(2, result.getTableCount(), "Should hide junction table despite extra audit columns");
+        assertEquals(1, result.getRelationCount(), "Should collapse into a single N:N relation");
+        assertTrue(result.getMermaidDiagram().contains("}o--o{"), "Should render many-to-many connector");
+    }
+
+    @Test
+    void testEntityWithTwoUnrelatedForeignKeysIsNotJunctionTable() {
+        // "employees" tiene 2 FKs (auto-referencia + departamento) pero su PK
+        // es su propio id, no las FKs: es una entidad real, no una tabla de unión.
+        String sql = """
+            CREATE TABLE departments (
+                id INTEGER PRIMARY KEY,
+                name VARCHAR(100)
+            );
+
+            CREATE TABLE employees (
+                id SERIAL PRIMARY KEY,
+                department_id INTEGER REFERENCES departments(id),
+                manager_id INTEGER REFERENCES employees(id)
+            );
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", true);
+
+        assertEquals(2, result.getTableCount(), "Should not hide employees as a junction table");
+        assertEquals(2, result.getRelationCount(), "Should keep both FK relations instead of collapsing to N:N");
+        assertFalse(result.getMermaidDiagram().contains("}o--o{"), "Should not render a many-to-many connector");
+    }
+
+    @Test
+    void testAlterTableAddConstraintForeignKey() {
+        // Patrón típico de pg_dump: las FKs se declaran después de crear todas las tablas
+        String sql = """
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                name VARCHAR(100)
+            );
+
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_id INTEGER
+            );
+
+            ALTER TABLE ONLY orders
+                ADD CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES customers(id);
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", false);
+
+        assertEquals(2, result.getTableCount(), "Should parse both tables");
+        assertEquals(1, result.getRelationCount(), "Should detect FK declared via ALTER TABLE");
+        String diagram = result.getMermaidDiagram();
+        assertTrue(diagram.contains("CUSTOMER_ID INTEGER FK"), "Should mark customer_id as FK");
+    }
+
+    @Test
+    void testAlterTableAddPrimaryKeyAndMultipleConstraints() {
+        String sql = """
+            CREATE TABLE students (
+                id INTEGER,
+                name VARCHAR(100)
+            );
+
+            CREATE TABLE courses (
+                id INTEGER,
+                title VARCHAR(100)
+            );
+
+            CREATE TABLE enrollments (
+                student_id INTEGER,
+                course_id INTEGER
+            );
+
+            ALTER TABLE ONLY students ADD CONSTRAINT students_pkey PRIMARY KEY (id);
+            ALTER TABLE ONLY courses ADD CONSTRAINT courses_pkey PRIMARY KEY (id);
+            ALTER TABLE ONLY enrollments ADD CONSTRAINT enrollments_pkey PRIMARY KEY (student_id, course_id);
+            ALTER TABLE ONLY enrollments ADD CONSTRAINT enrollments_student_fkey FOREIGN KEY (student_id) REFERENCES students(id);
+            ALTER TABLE ONLY enrollments ADD CONSTRAINT enrollments_course_fkey FOREIGN KEY (course_id) REFERENCES courses(id);
+            """;
+
+        ConversionResult result = SqlToMermaidConverter.convert(sql, "ER Diagram", "TB", true);
+
+        assertEquals(2, result.getTableCount(), "Should hide junction table detected via ALTER TABLE FKs");
+        assertEquals(1, result.getRelationCount(), "Should collapse into a single N:N relation");
+        assertTrue(result.getMermaidDiagram().contains("}o--o{"), "Should render many-to-many connector");
+    }
+
     @Test
     void testRealPostgreSQLScriptWithMixedTypes() {
         // Script real con tipos PostgreSQL variados
